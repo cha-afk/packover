@@ -2,6 +2,9 @@
 name = "packover"
 version = "1.1.0"
 edition = "2021"
+description = "Moves Claude chats, skills and settings between accounts, and brings Codex chats into Claude"
+license = "MIT"
+repository = "https://github.com/cha-afk/packover"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "x11"] }

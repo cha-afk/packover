@@ -68,6 +68,22 @@ cargo build --release
 
 On Mac, `packaging/mac-app.sh target/release/packover dist` makes the app. On Mac and Linux you can also run `packover backup` and `packover import [backup-folder]` in a terminal. Pushing a `v*` tag builds all three zips and attaches them to a GitHub release.
 
+## Code signing policy
+
+Windows releases are not signed yet. Once the project is accepted by SignPath, they will be signed with: Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- Committer, reviewer and approver: [cha-afk](https://github.com/cha-afk)
+- Releases are built from this repository by [GitHub Actions](.github/workflows/release.yml), and each one is approved by hand before it is signed.
+- Privacy: this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+## Uninstall
+
+Nothing is installed, so delete the Packover app. Your backups stay in `Desktop/Claude-Backups` until you delete them.
+
+## License
+
+[MIT](LICENSE). The bundled font, Instrument Sans, is under the [SIL Open Font License](assets/font/OFL.txt).
+
 ---
 
 Made by [cha-afk](https://github.com/cha-afk)
