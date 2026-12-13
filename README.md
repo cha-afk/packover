@@ -1,0 +1,67 @@
+<p align="center"><img src="assets/banner.png" alt="Packover: switch accounts, keep your chats. A small window with Backup, Import and Find buttons." width="100%"></p>
+
+# Packover
+
+Hit your usage limit and need to switch Claude accounts? Packover copies your chats, skills, plugins, memory, settings and MCP servers from one account to the other in two clicks.
+
+Unofficial tool. Not made by or affiliated with Anthropic.
+
+## Download
+
+Get the zip for your system from [Releases](../../releases/latest):
+
+| System | File |
+|---|---|
+| Windows 10 / 11 | `packover-windows.zip` |
+| macOS (Apple Silicon and Intel) | `packover-mac.zip` |
+| Linux | `packover-linux.zip` |
+
+Unzip it and open **Packover**. It is one small window.
+
+## Use
+
+1. Click **Backup**. Everything is saved to `Desktop/Claude-Backups/<date>`.
+2. In Claude, sign out and sign in with your other account.
+3. Quit Claude completely (Cmd+Q on Mac, Exit from the tray on Windows).
+4. Click **Import**. It takes the newest backup and files every chat under the account you are signed into.
+5. Open Claude again.
+
+## Chats gone from the sidebar?
+
+After switching accounts, reinstalling or updating, the Claude app can stop listing chats that are still on your computer. Click **Find** to see them, tick the ones you want and click **Restore**. Then quit Claude completely and open it again. No backup needed.
+
+Chats you deleted in Claude don't come back. Terminal chats and older versions of a chat are listed, but not ticked.
+
+### First launch
+
+The app is not signed, so your system warns you once:
+
+- **Mac:** if macOS blocks it, go to **System Settings > Privacy & Security** and click **Open Anyway**. It also asks to use your Desktop folder, where backups are kept.
+- **Windows:** if SmartScreen appears, click **More info**, then **Run anyway**.
+- **Linux:** run `./packover` from the unzipped folder.
+
+## What it copies
+
+- Claude Code: `~/.claude` (chats, memory, skills, plugins, settings, `CLAUDE.md`) and `~/.claude.json` (MCP servers, project settings)
+- Claude desktop app: Code-tab chat list, cowork sessions and their workspaces, `claude_desktop_config.json`
+
+It never copies logins, cookies or tokens, so each account stays signed in as itself.
+
+## Safety
+
+- It never deletes anything. A file only replaces an older copy of itself.
+- Before Import changes `~/.claude.json` or the desktop config, it saves the old file next to it as `*.before-import-<date>`.
+- Backups are not encrypted, and your settings can contain API keys (for MCP servers). Don't share the backup folder.
+- Each backup is a full copy, so delete old ones from `Claude-Backups` now and then.
+
+## Build from source
+
+```bash
+cargo build --release
+```
+
+On Mac, `packaging/mac-app.sh target/release/packover dist` makes the app. On Mac and Linux you can also run `packover backup` and `packover import [backup-folder]` in a terminal. Pushing a `v*` tag builds all three zips and attaches them to a GitHub release.
+
+---
+
+Made by [cha-afk](https://github.com/cha-afk)

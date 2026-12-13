@@ -1,0 +1,354 @@
+#![windows_subsystem = "windows"]
+mod find;
+mod ui;
+
+use serde_json::{Map, Value};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
+
+static COPIED: AtomicU64 = AtomicU64::new(0);
+
+const SKIP_IN_DOT_CLAUDE: &[&str] = &[
+    ".credentials.json", "sessions", "session-env", "shell-snapshots", "telemetry", "cache", "statsig", "ide",
+];
+const APP_ITEMS: &[&str] = &[
+    "claude-code-sessions", "local-agent-mode-sessions", "scratch-workspaces", "claude_desktop_config.json",
+];
+const ACCOUNT_KEYS: &[&str] = &["oauthAccount", "userID"];
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let h = home();
+    let result = match args.first().map(String::as_str) {
+        None => ui::run(h).map(|_| String::new()).map_err(io::Error::other),
+        Some("backup") => backup(&h),
+        Some("import") => import(&h, args.get(1).map(PathBuf::from)),
+        _ => {
+            eprintln!("usage: packover backup | import [backup-folder]");
+            std::process::exit(2);
+        }
+    };
+    match result {
+        Ok(summary) => println!("{summary}"),
+        Err(e) => {
+            eprintln!("FAILED: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn home() -> PathBuf {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .expect("cannot find your home folder")
+}
+
+fn app_dir(h: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        h.join("Library/Application Support/Claude")
+    } else if cfg!(windows) {
+        env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| h.join("AppData/Roaming")).join("Claude")
+    } else {
+        env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| h.join(".config")).join("Claude")
+    }
+}
+
+fn backups_root(h: &Path) -> PathBuf {
+    let desktop = h.join("Desktop");
+    if desktop.is_dir() { desktop } else { h.to_path_buf() }.join("Claude-Backups")
+}
+
+fn backup(h: &Path) -> io::Result<String> {
+    let name = stamp(SystemTime::now());
+    let done = backups_root(h).join(&name);
+    let dest = backups_root(h).join(format!(".partial-{name}"));
+    let mut c = Copier::default();
+    c.tree(&h.join(".claude"), &dest.join(".claude"), SKIP_IN_DOT_CLAUDE);
+    c.tree(&h.join(".claude.json"), &dest.join(".claude.json"), &[]);
+    let app = app_dir(h);
+    for item in APP_ITEMS {
+        c.tree(&app.join(item), &dest.join("app").join(item), &[]);
+    }
+    if c.copied == 0 {
+        let _ = fs::remove_dir_all(&dest);
+        return Err(io::Error::other(format!("nothing was backed up. {}", c.report("backed up"))));
+    }
+    fs::rename(&dest, &done)?;
+    Ok(format!("{}\nSaved to {}", c.report("backed up"), done.strip_prefix(h).unwrap_or(&done).display()))
+}
+
+fn import(h: &Path, from: Option<PathBuf>) -> io::Result<String> {
+    let src = match from {
+        Some(p) => p,
+        None => latest_backup(&backups_root(h))?,
+    };
+    if !src.join(".claude").is_dir() && !src.join("app").is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not a Claude backup", src.display())));
+    }
+    let mut c = Copier::default();
+    c.tree(&src.join(".claude"), &h.join(".claude"), SKIP_IN_DOT_CLAUDE);
+    let app = app_dir(h);
+    for item in APP_ITEMS.iter().filter(|i| !i.ends_with(".json")) {
+        c.tree(&src.join("app").join(item), &app.join(item), &[]);
+    }
+    merge_json_file(&src.join(".claude.json"), &h.join(".claude.json"), ACCOUNT_KEYS)?;
+    merge_json_file(&src.join("app/claude_desktop_config.json"), &app.join("claude_desktop_config.json"), &[])?;
+
+    let next = match current_account(&app) {
+        Some((acct, org)) => {
+            let target = app.join("claude-code-sessions").join(&acct).join(&org);
+            for chats in subdirs(&src.join("app/claude-code-sessions")).iter().flat_map(|a| subdirs(a)) {
+                c.tree(&chats, &target, &[]);
+            }
+            "Open Claude to see your chats. If it was already open, quit it completely first."
+        }
+        None => "Your chats are not in the sidebar yet: open Claude, sign in, then import again.",
+    };
+    Ok(format!("{}\n{next}", c.report("imported")))
+}
+
+fn latest_backup(root: &Path) -> io::Result<PathBuf> {
+    let none = || io::Error::new(io::ErrorKind::NotFound, "No backup found. Make one with Backup first");
+    if let Err(e) = fs::read_dir(root) {
+        return Err(if e.kind() == io::ErrorKind::NotFound { none() } else { e });
+    }
+    let finished = |p: &PathBuf| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    subdirs(root).into_iter().filter(finished).max().ok_or_else(none)
+}
+
+fn subdirs(p: &Path) -> Vec<PathBuf> {
+    fs::read_dir(p)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+        .unwrap_or_default()
+}
+
+fn current_account(app: &Path) -> Option<(String, String)> {
+    let v: Value = serde_json::from_slice(&fs::read(app.join("config.json")).ok()?).ok()?;
+    let get = |k: &str| v.get(k)?.as_str().map(str::to_owned);
+    let (acct, org) = (get("lastKnownAccountUuid")?, get("lastActiveOrgUuid")?);
+    let known = app.join("local-agent-mode-sessions/skills-plugin").join(&org);
+    (!known.is_dir() || known.join(&acct).is_dir()).then_some((acct, org))
+}
+
+fn email_of(h: &Path, acct: &str) -> Option<String> {
+    let v: Value = serde_json::from_slice(&fs::read(h.join(".claude.json")).ok()?).ok()?;
+    let o = v.get("oauthAccount")?;
+    (o.get("accountUuid")?.as_str()? == acct).then(|| o.get("emailAddress")?.as_str().map(str::to_owned))?
+}
+
+fn merge_json_file(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<()> {
+    let bytes = match fs::read(src) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    let from: Value = serde_json::from_slice(&bytes)?;
+    let mut cur = match fs::read(dst) {
+        Ok(b) => {
+            fs::copy(dst, dst.with_extension(format!("json.before-import-{}", stamp(SystemTime::now()))))?;
+            serde_json::from_slice(&b)?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => return Err(e),
+    };
+    add_missing(&mut cur, &from, skip);
+    let json = serde_json::to_vec_pretty(&cur)?;
+    let perms_from = if dst.exists() { dst } else { src };
+    replace(dst, |tmp| fs::copy(perms_from, tmp).and_then(|_| fs::write(tmp, &json)))
+}
+
+fn replace(dst: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let dst = fs::canonicalize(dst).unwrap_or_else(|_| dst.to_path_buf());
+    if let Some(dir) = dst.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut tmp = dst.clone().into_os_string();
+    tmp.push(".packover-tmp");
+    let tmp = PathBuf::from(tmp);
+    write(&tmp).and_then(|_| fs::rename(&tmp, &dst)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+fn add_missing(cur: &mut Value, from: &Value, skip: &[&str]) {
+    let (Value::Object(c), Value::Object(f)) = (cur, from) else { return };
+    for (k, v) in f {
+        if skip.contains(&k.as_str()) {
+            continue;
+        }
+        match c.get_mut(k) {
+            Some(existing) => add_missing(existing, v, &[]),
+            None => {
+                c.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Copier {
+    copied: u64,
+    failed: Vec<String>,
+}
+
+impl Copier {
+    fn tree(&mut self, src: &Path, dst: &Path, skip_top: &[&str]) {
+        let meta = match fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.failed.push(format!("{}: {e}", src.display()));
+                }
+                return;
+            }
+        };
+        let r = if meta.is_dir() {
+            fs::create_dir_all(dst).and_then(|_| fs::read_dir(src)).map(|entries| {
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    if name == ".DS_Store" || skip_top.iter().any(|s| name == *s) {
+                        continue;
+                    }
+                    self.tree(&e.path(), &dst.join(&name), &[]);
+                }
+            })
+        } else if meta.is_file() {
+            self.file(src, dst, &meta)
+        } else {
+            link(src, dst)
+        };
+        if let Err(e) = r {
+            self.failed.push(format!("{}: {e}", src.display()));
+        }
+    }
+
+    fn file(&mut self, src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Result<()> {
+        let mtime = meta.modified()?;
+        if fs::metadata(dst).and_then(|d| d.modified()).is_ok_and(|d| d >= mtime) {
+            return Ok(());
+        }
+        replace(dst, |tmp| {
+            fs::copy(src, tmp)?;
+            let _ = fs::File::options().write(true).open(tmp).and_then(|f| f.set_modified(mtime));
+            Ok(())
+        })?;
+        self.copied += 1;
+        COPIED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn report(&self, verb: &str) -> String {
+        let mut out = match self.copied {
+            0 if self.failed.is_empty() => "Everything was already up to date.".to_string(),
+            n => format!("{n} files {verb}."),
+        };
+        if !self.failed.is_empty() {
+            out += &format!("\n{} could not be copied:\n{}", self.failed.len(), self.failed.join("\n"));
+        }
+        out
+    }
+}
+
+#[cfg(unix)]
+fn link(src: &Path, dst: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dst).is_ok() {
+        return Ok(());
+    }
+    std::os::unix::fs::symlink(fs::read_link(src)?, dst)
+}
+
+#[cfg(not(unix))]
+fn link(_: &Path, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn stamp(t: SystemTime) -> String {
+    let s = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}_{:02}-{:02}-{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn stamp_is_utc_date() {
+        assert_eq!(stamp(SystemTime::UNIX_EPOCH), "1970-01-01_00-00-00");
+        assert_eq!(stamp(SystemTime::UNIX_EPOCH + Duration::from_secs(1_709_210_096)), "2024-02-29_12-34-56");
+    }
+
+    #[test]
+    fn merge_keeps_current_account_and_values() {
+        let mut cur = json!({"oauthAccount": {"accountUuid": "B"}, "projects": {"/a": {"x": 1}}});
+        let from = json!({"oauthAccount": {"accountUuid": "A", "extra": 1}, "userID": "A",
+                          "projects": {"/a": {"x": 2, "y": 3}, "/b": {}}, "mcpServers": {"s": {}}});
+        add_missing(&mut cur, &from, ACCOUNT_KEYS);
+        assert_eq!(cur, json!({"oauthAccount": {"accountUuid": "B"},
+            "projects": {"/a": {"x": 1, "y": 3}, "/b": {}}, "mcpServers": {"s": {}}}));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn backup_then_import_into_other_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = env::temp_dir().join(format!("packover-test-{}", std::process::id()));
+        let put = |p: PathBuf, text: &str| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        let h = root.join("home");
+        let app = app_dir(&h);
+        let sign_in = |acct: &str, org: &str| {
+            let v = json!({"lastKnownAccountUuid": acct, "lastActiveOrgUuid": org, "oauth:tokenCache": "SECRET"});
+            put(app.join("config.json"), &v.to_string());
+        };
+        put(app.join("claude-code-sessions/A/OA/local_1.json"), "chat");
+        put(h.join(".claude/skills/s/SKILL.md"), "skill");
+        put(h.join(".claude/.credentials.json"), "SECRET");
+        put(h.join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"A","emailAddress":"a@x"}}"#);
+        fs::set_permissions(h.join(".claude.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        for (acct, org) in [("A", "OA"), ("B", "OB")] {
+            fs::create_dir_all(app.join("local-agent-mode-sessions/skills-plugin").join(org).join(acct)).unwrap();
+        }
+        sign_in("A", "OA");
+        assert_eq!(email_of(&h, "A").as_deref(), Some("a@x"));
+        assert_eq!(email_of(&h, "B"), None);
+
+        backup(&h).unwrap();
+        let root_dir = backups_root(&h);
+        let bak = latest_backup(&root_dir).unwrap();
+        assert!(!bak.join(".claude/.credentials.json").exists() && !bak.join("app/config.json").exists());
+        fs::create_dir_all(root_dir.join(".partial-9999")).unwrap();
+        assert_eq!(latest_backup(&root_dir).unwrap(), bak);
+
+        sign_in("A", "OB");
+        import(&h, None).unwrap();
+        assert!(!app.join("claude-code-sessions/A/OB").exists());
+
+        sign_in("B", "OB");
+        fs::write(h.join(".claude/skills/s/SKILL.md"), "newer").unwrap();
+        import(&h, None).unwrap();
+        assert_eq!(fs::read_to_string(app.join("claude-code-sessions/B/OB/local_1.json")).unwrap(), "chat");
+        assert_eq!(fs::read_to_string(h.join(".claude/skills/s/SKILL.md")).unwrap(), "newer");
+        for e in fs::read_dir(&h).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".claude.json")) {
+            assert_eq!(e.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{:?}", e.path());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

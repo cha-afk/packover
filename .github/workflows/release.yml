@@ -1,0 +1,46 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, name: mac }
+          - { os: windows-latest, name: windows }
+          - { os: ubuntu-latest, name: linux }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.name == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+      - run: cargo test --release --locked
+      - name: build mac (Apple Silicon + Intel in one file)
+        if: matrix.name == 'mac'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          lipo -create -output packover target/*-apple-darwin/release/packover
+          packaging/mac-app.sh packover pkg
+          ditto -c -k pkg packover-mac.zip
+      - name: build linux
+        if: matrix.name == 'linux'
+        run: |
+          cargo build --release
+          zip -j packover-linux.zip target/release/packover
+      - name: build windows
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          cargo build --release
+          Copy-Item target/release/packover.exe "Packover.exe"
+          Compress-Archive "Packover.exe" packover-windows.zip
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: packover-${{ matrix.name }}.zip

@@ -1,0 +1,14 @@
+[package]
+name = "packover"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "x11"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+strip = true
