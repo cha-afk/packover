@@ -1,7 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#257a56"/><stop offset="1" stop-color="#185a3e"/></linearGradient></defs>
+<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#256349"/><stop offset="1" stop-color="#15402e"/></linearGradient></defs>
 <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#g)"/>
-<path fill="#f6f3ea" d="M300 272H724A56 56 0 0 1 780 328V404H244V328A56 56 0 0 1 300 272Z"/>
-<path fill="#f6f3ea" d="M244 432H780V632A56 56 0 0 1 724 688H486L372 790A14 14 0 0 1 348 780V688H300A56 56 0 0 1 244 632Z"/>
-<path fill="#e8a33d" d="M452 272H572V524L542 500L512 524L482 500L452 524Z"/>
+<line x1="789.3" y1="519.2" x2="839.1" y2="504.0" stroke="#ff8a5c" stroke-width="72" stroke-linecap="round"/>
+<line x1="687.7" y1="370.8" x2="747.9" y2="290.9" stroke="#ff8a5c" stroke-width="72" stroke-linecap="round"/>
+<line x1="512.0" y1="360.0" x2="512.0" y2="202.0" stroke="#ff8a5c" stroke-width="72" stroke-linecap="round"/>
+<line x1="336.3" y1="370.8" x2="276.1" y2="290.9" stroke="#ff8a5c" stroke-width="72" stroke-linecap="round"/>
+<line x1="234.7" y1="519.2" x2="184.9" y2="504.0" stroke="#ff8a5c" stroke-width="72" stroke-linecap="round"/>
+<path fill="#fff6ea" d="M360 436H664A56 56 0 0 1 720 492V714A56 56 0 0 1 664 770H540L430 866A16 16 0 0 1 404 854V770H360A56 56 0 0 1 304 714V492A56 56 0 0 1 360 436Z"/>
+<path fill="#ff8a5c" d="M452 436H572V620L512 582L452 620Z"/>
 </svg>

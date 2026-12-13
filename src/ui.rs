@@ -1,3 +1,4 @@
+use crate::codex;
 use crate::find::{find, restore, Missing};
 use crate::{app_dir, backup, backups_root, current_account, email_of, import, latest_backup, COPIED};
 use eframe::egui::{
@@ -67,8 +68,8 @@ const STEPS: [(&str, &str, Option<(&str, &str, &str, Job)>); 3] = [
 pub fn run(h: PathBuf) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 560.0])
-            .with_min_inner_size([440.0, 520.0])
+            .with_inner_size([480.0, 620.0])
+            .with_min_inner_size([440.0, 580.0])
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon")),
         ..Default::default()
     };
@@ -78,6 +79,7 @@ pub fn run(h: PathBuf) -> Result<(), String> {
     let mut running: Option<(&str, &str, Receiver<io::Result<String>>)> = None;
     let mut result: Option<Result<String, (&str, String)>> = None;
     let mut fonts_set = false;
+    let mut from_codex = false;
     let mut finding: Option<Receiver<io::Result<Vec<Missing>>>> = None;
     let mut found: Vec<(Missing, bool)> = Vec::new();
 
@@ -105,11 +107,14 @@ pub fn run(h: PathBuf) -> Result<(), String> {
         if let Some(r) = looked {
             finding = None;
             match r {
-                Err(e) => result = Some(Err(("Couldn't look for missing chats", e))),
+                Err(e) => result = Some(Err(("Couldn't look through the chats", e))),
+                Ok(list) if list.is_empty() && from_codex => {
+                    result = Some(Ok("No Codex chats to add\nNone on this computer, or they are all in Claude already".into()));
+                }
                 Ok(list) if list.is_empty() => {
                     result = Some(Ok("No missing chats\nEvery chat on this computer is already in your sidebar".into()));
                 }
-                Ok(list) => found = list.into_iter().map(|m| { let tick = m.note.is_none(); (m, tick) }).collect(),
+                Ok(list) => found = list.into_iter().map(|m| { let tick = m.note.is_none() && !from_codex; (m, tick) }).collect(),
             }
         }
         refresh |= ui.input(|i| i.events.contains(&egui::Event::WindowFocused(true)));
@@ -135,13 +140,13 @@ pub fn run(h: PathBuf) -> Result<(), String> {
             ui.add_space(20.0);
 
             if !found.is_empty() {
-                match missing_list(ui, &c, &mut found) {
+                match missing_list(ui, &c, &mut found, from_codex) {
                     Choice::None => {}
                     Choice::Back => found.clear(),
                     Choice::Restore => {
                         let chosen: Vec<_> = found.drain(..).filter(|(_, ticked)| *ticked).map(|(m, _)| m).collect();
                         let job = move |h: &Path| restore(h, &chosen);
-                        running = Some(("Restoring", "Restore failed", spawn(ui.ctx(), &h, job)));
+                        running = Some(("Copying chats", "That didn't work", spawn(ui.ctx(), &h, job)));
                     }
                 }
                 return;
@@ -174,14 +179,21 @@ pub fn run(h: PathBuf) -> Result<(), String> {
             }
 
             ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, c.line));
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
-            let mut cell = ui.new_child(UiBuilder::new().max_rect(row.with_min_y(row.top() + 16.0)));
-            cell.label(medium("Chats gone from the sidebar?", 15.0).color(c.text));
-            cell.label(RichText::new("Finds the ones still on this computer").size(13.0).color(c.secondary));
-            let place = Rect::from_min_size(pos2(row.right() - 88.0, row.top() + 18.0), vec2(88.0, 36.0));
-            if cell.add_enabled_ui(idle, |ui| ui.put(place, styled(&c, "Find", false))).inner.clicked() {
-                finding = Some(spawn(ui.ctx(), &h, find));
-                result = None;
+            ui.add_space(16.0);
+            for (title, hint, name, codex) in [
+                ("Chats gone from the sidebar?", "Finds the ones still on this computer", "Find", false),
+                ("Continue a Codex chat in Claude", "Copies it over, Codex keeps its own", "Choose", true),
+            ] {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+                let mut cell = ui.new_child(UiBuilder::new().max_rect(row));
+                cell.label(medium(title, 15.0).color(c.text));
+                cell.label(RichText::new(hint).size(13.0).color(c.secondary));
+                let place = Rect::from_min_size(pos2(row.right() - 88.0, row.top() + 2.0), vec2(88.0, 36.0));
+                if cell.add_enabled_ui(idle, |ui| ui.put(place, styled(&c, name, false))).inner.clicked() {
+                    from_codex = codex;
+                    finding = Some(spawn(ui.ctx(), &h, if codex { codex::find } else { find }));
+                    result = None;
+                }
             }
 
             let (title, color, details) = if finding.is_some() {
@@ -216,14 +228,20 @@ enum Choice {
     Restore,
 }
 
-fn missing_list(ui: &mut egui::Ui, c: &Palette, found: &mut [(Missing, bool)]) -> Choice {
+fn missing_list(ui: &mut egui::Ui, c: &Palette, found: &mut [(Missing, bool)], from_codex: bool) -> Choice {
     let mut choice = Choice::None;
     let n = found.len();
-    let title = if n == 1 { "1 chat isn't in your sidebar".into() } else { format!("{n} chats aren't in your sidebar") };
+    let title = match (from_codex, n) {
+        (true, 1) => "1 Codex chat on this computer".into(),
+        (true, _) => format!("{n} Codex chats on this computer"),
+        (false, 1) => "1 chat isn't in your sidebar".into(),
+        (false, _) => format!("{n} chats aren't in your sidebar"),
+    };
     ui.label(medium(&title, 15.0).color(c.text));
     ui.add_space(8.0);
     let list_height = ui.available_height() - 52.0;
     ScrollArea::vertical().auto_shrink([false, false]).max_height(list_height).show(ui, |ui| {
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, c.secondary);
         for (chat, ticked) in found.iter_mut() {
             ui.checkbox(ticked, RichText::new(&chat.title).size(14.0).color(c.text));
             let when = ago(SystemTime::UNIX_EPOCH + Duration::from_millis(chat.last));
@@ -240,7 +258,7 @@ fn missing_list(ui: &mut egui::Ui, c: &Palette, found: &mut [(Missing, bool)]) -
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         let ticked = found.iter().filter(|(_, t)| *t).count();
-        let name = format!("Restore {ticked}");
+        let name = format!("{} {ticked}", if from_codex { "Add" } else { "Restore" });
         if ui.add_enabled(ticked > 0, styled(c, &name, true).min_size(vec2(112.0, 36.0))).clicked() {
             choice = Choice::Restore;
         }

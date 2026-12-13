@@ -2,7 +2,7 @@
 
 # Packover
 
-Hit your usage limit and need to switch Claude accounts? Packover copies your chats, skills, plugins, memory, settings and MCP servers from one account to the other in two clicks.
+Using more than one Claude account? Packover copies your chats, skills, plugins, memory, settings and MCP servers from one account to the other in two clicks. It can also bring your Codex chats into Claude.
 
 Unofficial tool. Not made by or affiliated with Anthropic.
 
@@ -18,6 +18,14 @@ Get the zip for your system from [Releases](../../releases/latest):
 
 Unzip it and open **Packover**. It is one small window.
 
+### First launch
+
+The app is not signed, so your system warns you once:
+
+- **Mac:** if macOS blocks it, go to **System Settings > Privacy & Security** and click **Open Anyway**. It also asks to use your Desktop folder, where backups are kept.
+- **Windows:** if SmartScreen appears, click **More info**, then **Run anyway**.
+- **Linux:** run `./packover` from the unzipped folder.
+
 ## Use
 
 1. Click **Backup**. Everything is saved to `Desktop/Claude-Backups/<date>`.
@@ -32,13 +40,11 @@ After switching accounts, reinstalling or updating, the Claude app can stop list
 
 Chats you deleted in Claude don't come back. Terminal chats and older versions of a chat are listed, but not ticked.
 
-### First launch
+## Continue a Codex chat in Claude
 
-The app is not signed, so your system warns you once:
+Click **Choose** to see the Codex chats on this computer, tick the ones you want and click **Add**. Then quit Claude completely and open it again. Claude asks if you trust an imported chat before it continues, because the text came from another AI.
 
-- **Mac:** if macOS blocks it, go to **System Settings > Privacy & Security** and click **Open Anyway**. It also asks to use your Desktop folder, where backups are kept.
-- **Windows:** if SmartScreen appears, click **More info**, then **Run anyway**.
-- **Linux:** run `./packover` from the unzipped folder.
+Your messages and Codex's replies come over. Images, commands it ran and its thinking don't. It is a one-time copy: Codex keeps its own chat, and what you write there later isn't added. Archived chats, `codex exec` runs and helper agents aren't listed, and neither are chats Codex has compressed (`.jsonl.zst`, off by default).
 
 ## What it copies
 

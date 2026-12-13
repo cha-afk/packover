@@ -7,11 +7,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const CODEX: &str = "codex";
+
 pub struct Missing {
     pub title: String,
     pub folder: String,
     pub last: u64,
     pub note: Option<&'static str>,
+    pub chat: Option<(PathBuf, String)>,
     file_name: String,
     record: Value,
 }
@@ -40,6 +43,7 @@ pub fn find(h: &Path) -> io::Result<Vec<Missing>> {
                 folder: record["cwd"].as_str().unwrap_or_default().into(),
                 last: record["lastActivityAt"].as_u64().unwrap_or(0),
                 note: None,
+                chat: None,
                 file_name,
                 record,
             });
@@ -71,26 +75,50 @@ pub fn restore(h: &Path, chats: &[Missing]) -> io::Result<String> {
         if dst.exists() {
             continue;
         }
-        replace(&dst, |tmp| {
-            fs::write(tmp, serde_json::to_vec(&m.record)?)?;
-            #[cfg(unix)]
-            fs::set_permissions(tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-            Ok(())
-        })?;
+        if let Some((path, text)) = m.chat.as_ref().filter(|(path, _)| !path.exists()) {
+            write_private(path, text.as_bytes())?;
+        }
+        write_private(&dst, &serde_json::to_vec(&m.record)?)?;
         done += 1;
     }
     let s = if done == 1 { "" } else { "s" };
-    Ok(format!("{done} chat{s} restored\nQuit Claude completely and open it again to see them"))
+    let (did, then) = if chats.iter().any(|m| m.chat.is_some()) {
+        ("added", ". Claude asks if you trust each one before it continues")
+    } else {
+        ("restored", "")
+    };
+    Ok(format!("{done} chat{s} {did}\nQuit Claude completely and open it again to see them{then}"))
 }
 
-fn sidebar_dir(h: &Path) -> io::Result<PathBuf> {
+fn write_private(dst: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(dst, |tmp| {
+        fs::write(tmp, bytes)?;
+        #[cfg(unix)]
+        fs::set_permissions(tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        Ok(())
+    })
+}
+
+pub fn record(id: &str, folder: &str, title: String, first: u64, last: u64, from_codex: bool) -> Missing {
+    let mut record = json!({
+        "recordKind": "ccd", "sessionId": format!("local_{id}"), "cliSessionId": id,
+        "cwd": folder, "originCwd": folder, "title": title,
+        "createdAt": first, "lastActivityAt": last, "isArchived": false,
+    });
+    if from_codex {
+        record["importedFrom"] = CODEX.into();
+    }
+    Missing { title, folder: folder.into(), last, note: None, chat: None, file_name: format!("local_{id}.json"), record }
+}
+
+pub fn sidebar_dir(h: &Path) -> io::Result<PathBuf> {
     let app = app_dir(h);
     let (acct, org) = current_account(&app)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Open Claude and sign in first"))?;
     Ok(app.join("claude-code-sessions").join(acct).join(org))
 }
 
-fn chat_files(projects: &Path) -> io::Result<HashMap<String, PathBuf>> {
+pub fn chat_files(projects: &Path) -> io::Result<HashMap<String, PathBuf>> {
     let mut out = HashMap::new();
     for dir in subdirs(projects) {
         for e in fs::read_dir(dir)? {
@@ -135,6 +163,7 @@ fn read_chat(id: &str, path: &Path, older: &mut HashSet<String>) -> io::Result<O
     let project = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
     let (mut title, mut first_words, mut cwd) = (None, None, None::<String>);
     let (mut first, mut last, mut answered, mut note) = (None, 0, false, None);
+    let mut from_codex = false;
     for line in BufReader::new(fs::File::open(path)?).split(b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(&line?) else { continue };
         if v["isSidechain"] == true {
@@ -151,6 +180,7 @@ fn read_chat(id: &str, path: &Path, older: &mut HashSet<String>) -> io::Result<O
         }
         match v["entrypoint"].as_str() {
             Some(e) if e.starts_with("sdk") => return Ok(None),
+            Some(CODEX) => from_codex = true,
             Some("cli") => note = Some("from the terminal"),
             _ => {}
         }
@@ -166,25 +196,22 @@ fn read_chat(id: &str, path: &Path, older: &mut HashSet<String>) -> io::Result<O
     }
     let (Some(folder), true) = (cwd, answered) else { return Ok(None) };
     let title = title.or(first_words).unwrap_or_else(|| "Untitled chat".into());
-    let record = json!({
-        "recordKind": "ccd", "sessionId": format!("local_{id}"), "cliSessionId": id,
-        "cwd": folder, "originCwd": folder, "title": title,
-        "createdAt": first.unwrap_or(last), "lastActivityAt": last, "isArchived": false,
-    });
-    Ok(Some(Missing { title, folder, last, note, file_name: format!("local_{id}.json"), record }))
+    Ok(Some(Missing { note, ..record(id, &folder, title, first.unwrap_or(last), last, from_codex) }))
 }
 
-fn words(content: &Value) -> Option<String> {
+pub fn words(content: &Value) -> Option<String> {
     let text = content.as_str().or_else(|| content.as_array()?.iter().find_map(|b| b["text"].as_str()))?;
     let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('<'))?;
-    Some(line.chars().take(60).collect())
+    let Some((end, _)) = line.char_indices().nth(60) else { return Some(line.into()) };
+    let whole_words = line[..end].rsplit_once(' ').map_or(&line[..end], |(kept, _)| kept);
+    Some(format!("{whole_words}…"))
 }
 
-fn encoded(cwd: &str) -> String {
+pub fn encoded(cwd: &str) -> String {
     cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-fn millis(iso: &str) -> Option<u64> {
+pub fn millis(iso: &str) -> Option<u64> {
     let n = |r: std::ops::Range<usize>| iso.get(r)?.parse::<i64>().ok();
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let y = if m <= 2 { y - 1 } else { y };
@@ -204,6 +231,14 @@ mod tests {
         assert_eq!(millis("2024-02-29T12:34:56.789Z"), Some(1_709_210_096_789));
         assert_eq!(millis("2026-01-01T00:00:00Z"), Some(1_767_225_600_000));
         assert_eq!(millis("nonsense"), None);
+    }
+
+    #[test]
+    fn long_titles_end_at_a_word() {
+        let title = |t: &str| words(&json!(t)).unwrap();
+        assert_eq!(title("Fix the login page"), "Fix the login page");
+        assert_eq!(title("Why does search return nothing for two-word queries? It works"), "Why does search return nothing for two-word queries? It…");
+        assert_eq!(title(&"ü".repeat(70)), "ü".repeat(60) + "…");
     }
 
     #[cfg(target_os = "macos")]
