@@ -258,9 +258,22 @@ fn subdirs(p: &Path) -> Vec<PathBuf> {
 fn current_account(app: &Path) -> Option<(String, String)> {
     let v: Value = serde_json::from_slice(&fs::read(app.join("config.json")).ok()?).ok()?;
     let get = |k: &str| v.get(k)?.as_str().map(str::to_owned);
-    let (acct, org) = (get("lastKnownAccountUuid")?, get("lastActiveOrgUuid")?);
-    let known = app.join("local-agent-mode-sessions/skills-plugin").join(&org);
-    (!known.is_dir() || known.join(&acct).is_dir()).then_some((acct, org))
+    let acct = get("lastKnownAccountUuid")?;
+    let skills = app.join("local-agent-mode-sessions/skills-plugin");
+    if let Some(org) = get("lastActiveOrgUuid") {
+        let known = skills.join(&org);
+        return (!known.is_dir() || known.join(&acct).is_dir()).then_some((acct, org));
+    }
+    // Newer Claude builds no longer write lastActiveOrgUuid: use the org folder Claude made for this account.
+    let newest = |dirs: Vec<PathBuf>| {
+        dirs.into_iter()
+            .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
+            .max()
+            .and_then(|(_, p)| Some(p.file_name()?.to_string_lossy().into_owned()))
+    };
+    let org = newest(subdirs(&skills).into_iter().filter(|o| o.join(&acct).is_dir()).collect())
+        .or_else(|| newest(subdirs(&app.join("claude-code-sessions").join(&acct))))?;
+    Some((acct, org))
 }
 
 fn email_of(h: &Path, acct: &str) -> Option<String> {
@@ -564,6 +577,13 @@ mod tests {
         import(&h, None, false).unwrap();
         assert_eq!(fs::read_to_string(app.join("claude-code-sessions/B/OB/local_1.json")).unwrap(), "chat");
         assert_eq!(fs::read_to_string(h.join(".claude/skills/s/SKILL.md")).unwrap(), "newer");
+
+        // Newer Claude builds leave lastActiveOrgUuid out of config.json.
+        fs::create_dir_all(app.join("local-agent-mode-sessions/skills-plugin/OC/C")).unwrap();
+        put(app.join("config.json"), r#"{"lastKnownAccountUuid":"C"}"#);
+        assert_eq!(current_account(&app), Some(("C".into(), "OC".into())));
+        import(&h, None, false).unwrap();
+        assert_eq!(fs::read_to_string(app.join("claude-code-sessions/C/OC/local_1.json")).unwrap(), "chat");
         for e in fs::read_dir(&h).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".claude.json")) {
             assert_eq!(e.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{:?}", e.path());
         }
