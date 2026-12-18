@@ -28,11 +28,13 @@ The app is not signed, so your system warns you once:
 
 ## Use
 
-1. Click **Backup**. Everything is saved to `Desktop/Claude-Backups/<date>`.
+1. Click **Backup**. Everything is saved to `Desktop/Claude-Backups/<date>`. To leave out chats and settings, tick **Only skills and plugins** first.
 2. In Claude, sign out and sign in with your other account.
 3. Quit Claude completely (Cmd+Q on Mac, Exit from the tray on Windows).
 4. Click **Import**. It takes the newest backup and files every chat under the account you are signed into.
 5. Open Claude again.
+
+To move to another computer (or a remote desktop), copy the newest folder from `Claude-Backups` to `Desktop/Claude-Backups` there, then click **Import** there.
 
 ## Chats gone from the sidebar?
 
@@ -51,12 +53,14 @@ Your messages and Codex's replies come over. Images, commands it ran and its thi
 - Claude Code: `~/.claude` (chats, memory, skills, plugins, settings, `CLAUDE.md`) and `~/.claude.json` (MCP servers, project settings)
 - Claude desktop app: Code-tab chat list, cowork sessions and their workspaces, `claude_desktop_config.json`
 
+With **Only skills and plugins** it copies just `~/.claude/skills`, `~/.claude/plugins` (with any data the plugins saved), marketplaces kept in `~/.claude`, and which plugins are switched on.
+
 It never copies logins, cookies or tokens, so each account stays signed in as itself.
 
 ## Safety
 
 - It never deletes anything. A file only replaces an older copy of itself.
-- Before Import changes `~/.claude.json` or the desktop config, it saves the old file next to it as `*.before-import-<date>`.
+- Before Import changes `~/.claude.json`, the desktop config or the plugin lists, it saves the old file next to it as `*.before-import-<date>`.
 - Backups are not encrypted, and your settings can contain API keys (for MCP servers). Don't share the backup folder.
 - Each backup is a full copy, so delete old ones from `Claude-Backups` now and then.
 

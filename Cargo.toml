@@ -1,14 +1,23 @@
 [package]
 name = "packover"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Moves Claude chats, skills and settings between accounts, and brings Codex chats into Claude"
 license = "MIT"
 repository = "https://github.com/cha-afk/packover"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "links", "wayland", "x11"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow"] }
+
+# DirectX 12 can draw without a graphics card. OpenGL can't, so over RDP or on a server the window never opened.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features"] }
+# Only here to turn on "dx12"; keep it on the version eframe uses.
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

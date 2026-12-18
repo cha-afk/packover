@@ -1,6 +1,8 @@
 use crate::codex;
 use crate::find::{find, restore, Missing};
-use crate::{app_dir, backup, backups_root, current_account, email_of, import, latest_backup, COPIED};
+use crate::{
+    app_dir, backup, backup_skills, backups_root, current_account, email_of, import, is_skills_only, latest_backup, COPIED,
+};
 use eframe::egui::{
     self, pos2, vec2, Align2, Button, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Rect, RichText,
     ScrollArea, Sense, Stroke, UiBuilder,
@@ -80,6 +82,7 @@ pub fn run(h: PathBuf) -> Result<(), String> {
     let mut result: Option<Result<String, (&str, String)>> = None;
     let mut fonts_set = false;
     let mut from_codex = false;
+    let mut skills_only = false;
     let mut finding: Option<Receiver<io::Result<Vec<Missing>>>> = None;
     let mut found: Vec<(Missing, bool)> = Vec::new();
 
@@ -165,9 +168,16 @@ pub fn run(h: PathBuf) -> Result<(), String> {
                 let text = Rect::from_min_max(pos2(row.left() + 40.0, row.top()), row.max);
                 let mut cell = ui.new_child(UiBuilder::new().max_rect(text));
                 cell.label(medium(title, 15.0).color(c.text));
-                cell.label(RichText::new(*hint).size(13.0).color(c.secondary));
+                let hint = if i == 0 && skills_only { "Skills and plugins, no chats or settings" } else { hint };
+                cell.label(RichText::new(hint).size(13.0).color(c.secondary));
+                if i == 0 {
+                    cell.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, c.secondary);
+                    let label = RichText::new("Only skills and plugins").size(13.0).color(c.text);
+                    cell.add_enabled(idle, egui::Checkbox::new(&mut skills_only, label));
+                }
 
                 let Some((name, busy, failed, job)) = *action else { continue };
+                let job = if i == 0 && skills_only { backup_skills } else { job };
                 let button = styled(&c, name, i == 0);
                 let place = Rect::from_min_size(pos2(row.right() - 88.0, row.top() + 2.0), vec2(88.0, 36.0));
                 let clicked = cell.add_enabled_ui(idle, |ui| ui.put(place, button)).inner.clicked();
@@ -315,10 +325,13 @@ fn status(h: &Path) -> (String, String) {
         None => "Nobody yet, open Claude and sign in".into(),
     };
     let last = match latest_backup(&backups_root(h)) {
-        Ok(p) => match fs::metadata(&p).and_then(|m| m.created()) {
-            Ok(t) => ago(t),
-            Err(_) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-        },
+        Ok(p) => {
+            let when = match fs::metadata(&p).and_then(|m| m.created()) {
+                Ok(t) => ago(t),
+                Err(_) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            };
+            when + if is_skills_only(&p) { ", skills and plugins only" } else { "" }
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => "none yet".into(),
         Err(e) => e.to_string(),
     };

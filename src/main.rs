@@ -3,10 +3,10 @@ mod codex;
 mod find;
 mod ui;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::{
     env, fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
@@ -20,12 +20,27 @@ const APP_ITEMS: &[&str] = &[
     "claude-code-sessions", "local-agent-mode-sessions", "scratch-workspaces", "claude_desktop_config.json",
 ];
 const ACCOUNT_KEYS: &[&str] = &["oauthAccount", "userID"];
+const PLUGIN_LISTS: &[&str] = &["installed_plugins.json", "known_marketplaces.json"];
+const PLUGIN_SETTINGS: &str = "plugin-settings.json";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let h = home();
     let result = match args.first().map(String::as_str) {
-        None => ui::run(h).map(|_| String::new()).map_err(io::Error::other),
+        None => {
+            #[cfg(windows)]
+            std::panic::set_hook(Box::new(|p| {
+                if std::thread::current().name() == Some("main") {
+                    alert(&p.to_string());
+                }
+            }));
+            let opened = ui::run(h);
+            #[cfg(windows)]
+            if let Err(e) = &opened {
+                alert(e);
+            }
+            opened.map(|_| String::new()).map_err(io::Error::other)
+        }
         Some("backup") => backup(&h),
         Some("import") => import(&h, args.get(1).map(PathBuf::from)),
         _ => {
@@ -40,6 +55,19 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+// The Windows app has no console, so without this a failed start shows nothing at all.
+#[cfg(windows)]
+fn alert(error: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(window: *mut std::ffi::c_void, text: *const u16, title: *const u16, style: u32) -> i32;
+    }
+    const MB_ICONERROR: u32 = 0x10;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (text, title) = (wide(&format!("Packover could not open.\n\n{error}")), wide("Packover"));
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
 }
 
 fn home() -> PathBuf {
@@ -65,16 +93,57 @@ fn backups_root(h: &Path) -> PathBuf {
 }
 
 fn backup(h: &Path) -> io::Result<String> {
-    let name = stamp(SystemTime::now());
+    pack(h, "", |c, dest| {
+        c.tree(&h.join(".claude"), &dest.join(".claude"), SKIP_IN_DOT_CLAUDE);
+        c.tree(&h.join(".claude.json"), &dest.join(".claude.json"), &[]);
+        let app = app_dir(h);
+        for item in APP_ITEMS {
+            c.tree(&app.join(item), &dest.join("app").join(item), &[]);
+        }
+        Ok(())
+    })
+}
+
+fn backup_skills(h: &Path) -> io::Result<String> {
+    let claude = h.join(".claude");
+    pack(h, "_skills-plugins", |c, dest| {
+        for item in ["skills", "plugins"] {
+            c.tree(&claude.join(item), &dest.join(".claude").join(item), &[]);
+        }
+        // Marketplaces added from a folder can sit in .claude, next to "plugins".
+        let known = read_json(&claude.join("plugins/known_marketplaces.json"))?.unwrap_or_default();
+        for m in known.as_object().into_iter().flat_map(Map::values) {
+            let Some(dir) = m["installLocation"].as_str().and_then(|p| Path::new(p).strip_prefix(&claude).ok()) else {
+                continue;
+            };
+            let inside = dir.components().all(|p| matches!(p, Component::Normal(_)));
+            if inside && dir != Path::new("") && !dir.starts_with("plugins") {
+                c.tree(&claude.join(dir), &dest.join(".claude").join(dir), &[]);
+            }
+        }
+        // Only the plugin part of the settings: the rest can hold API keys.
+        let all = read_json(&claude.join("settings.json"))?.unwrap_or_default();
+        let mut plugin_part = json!({});
+        for key in ["enabledPlugins", "extraKnownMarketplaces"] {
+            if let Some(v) = all.get(key) {
+                plugin_part[key] = v.clone();
+            }
+        }
+        fs::create_dir_all(dest)?;
+        fs::write(dest.join(PLUGIN_SETTINGS), serde_json::to_vec_pretty(&plugin_part)?)
+    })
+}
+
+fn is_skills_only(backup: &Path) -> bool {
+    backup.join(PLUGIN_SETTINGS).is_file()
+}
+
+fn pack(h: &Path, suffix: &str, fill: impl FnOnce(&mut Copier, &Path) -> io::Result<()>) -> io::Result<String> {
+    let name = stamp(SystemTime::now()) + suffix;
     let done = backups_root(h).join(&name);
     let dest = backups_root(h).join(format!(".partial-{name}"));
     let mut c = Copier::default();
-    c.tree(&h.join(".claude"), &dest.join(".claude"), SKIP_IN_DOT_CLAUDE);
-    c.tree(&h.join(".claude.json"), &dest.join(".claude.json"), &[]);
-    let app = app_dir(h);
-    for item in APP_ITEMS {
-        c.tree(&app.join(item), &dest.join("app").join(item), &[]);
-    }
+    fill(&mut c, &dest)?;
     if c.copied == 0 {
         let _ = fs::remove_dir_all(&dest);
         return Err(io::Error::other(format!("nothing was backed up. {}", c.report("backed up"))));
@@ -92,13 +161,23 @@ fn import(h: &Path, from: Option<PathBuf>) -> io::Result<String> {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not a Claude backup", src.display())));
     }
     let mut c = Copier::default();
-    c.tree(&src.join(".claude"), &h.join(".claude"), SKIP_IN_DOT_CLAUDE);
+    let (from, to) = (src.join(".claude"), h.join(".claude"));
+    c.tree(&from, &to, &[SKIP_IN_DOT_CLAUDE, &["plugins"]].concat());
+    c.tree(&from.join("plugins"), &to.join("plugins"), PLUGIN_LISTS);
+    for list in PLUGIN_LISTS {
+        merge_json_file(&from.join("plugins").join(list), &to.join("plugins").join(list), &[], Some(&to))?;
+    }
+    if is_skills_only(&src) {
+        merge_json_file(&src.join(PLUGIN_SETTINGS), &to.join("settings.json"), &[], Some(&to))?;
+        let next = "This backup has skills and plugins only, no chats. Quit Claude completely and open it again.";
+        return Ok(format!("{}\n{next}", c.report("imported")));
+    }
     let app = app_dir(h);
     for item in APP_ITEMS.iter().filter(|i| !i.ends_with(".json")) {
         c.tree(&src.join("app").join(item), &app.join(item), &[]);
     }
-    merge_json_file(&src.join(".claude.json"), &h.join(".claude.json"), ACCOUNT_KEYS)?;
-    merge_json_file(&src.join("app/claude_desktop_config.json"), &app.join("claude_desktop_config.json"), &[])?;
+    merge_json_file(&src.join(".claude.json"), &h.join(".claude.json"), ACCOUNT_KEYS, None)?;
+    merge_json_file(&src.join("app/claude_desktop_config.json"), &app.join("claude_desktop_config.json"), &[], None)?;
 
     let next = match current_account(&app) {
         Some((acct, org)) => {
@@ -142,12 +221,32 @@ fn email_of(h: &Path, acct: &str) -> Option<String> {
     (o.get("accountUuid")?.as_str()? == acct).then(|| o.get("emailAddress")?.as_str().map(str::to_owned))?
 }
 
-fn merge_json_file(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<()> {
-    let bytes = match fs::read(src) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        r => r?,
-    };
-    let from: Value = serde_json::from_slice(&bytes)?;
+fn read_json(path: &Path) -> io::Result<Option<Value>> {
+    match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        r => Ok(Some(serde_json::from_slice(&r?)?)),
+    }
+}
+
+/// Points paths inside another computer's or user's `.claude` folder at this one.
+fn rehome(v: &mut Value, claude: &Path) {
+    match v {
+        Value::String(s) => {
+            let Some((_, rest)) = s.split_once("/.claude/").or_else(|| s.split_once("\\.claude\\")) else { return };
+            let path = claude.join(rest.split(['/', '\\']).collect::<PathBuf>());
+            *s = path.to_string_lossy().into_owned();
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| rehome(v, claude)),
+        Value::Object(o) => o.values_mut().for_each(|v| rehome(v, claude)),
+        _ => {}
+    }
+}
+
+fn merge_json_file(src: &Path, dst: &Path, skip: &[&str], claude: Option<&Path>) -> io::Result<()> {
+    let Some(mut from) = read_json(src)? else { return Ok(()) };
+    if let Some(claude) = claude {
+        rehome(&mut from, claude);
+    }
     let mut cur = match fs::read(dst) {
         Ok(b) => {
             fs::copy(dst, dst.with_extension(format!("json.before-import-{}", stamp(SystemTime::now()))))?;
@@ -285,7 +384,6 @@ fn stamp(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::time::Duration;
 
     #[test]
@@ -302,6 +400,43 @@ mod tests {
         add_missing(&mut cur, &from, ACCOUNT_KEYS);
         assert_eq!(cur, json!({"oauthAccount": {"accountUuid": "B"},
             "projects": {"/a": {"x": 1, "y": 3}, "/b": {}}, "mcpServers": {"s": {}}}));
+    }
+
+    #[test]
+    fn skills_backup_moves_to_another_user() {
+        let root = env::temp_dir().join(format!("packover-skills-{}", std::process::id()));
+        let put = |p: PathBuf, text: &str| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        let read = |p: PathBuf| read_json(&p).unwrap().unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        let (ac, bc) = (a.join(".claude"), b.join(".claude"));
+        put(ac.join("skills/s/SKILL.md"), "skill");
+        put(ac.join("plugins/cache/p/plugin.json"), "{}");
+        put(ac.join("my-market/m.json"), "{}");
+        put(ac.join("projects/x/chat.jsonl"), "chat");
+        put(ac.join("plugins/installed_plugins.json"),
+            &json!({"plugins": {"p@m": [{"installPath": ac.join("plugins").join("cache").join("p")}]}}).to_string());
+        put(ac.join("plugins/known_marketplaces.json"), &json!({
+            "m": {"installLocation": ac.join("my-market")}, "all": {"installLocation": ac}}).to_string());
+        put(ac.join("settings.json"), r#"{"env":{"KEY":"SECRET"},"enabledPlugins":{"p@m":true}}"#);
+        put(bc.join("plugins/installed_plugins.json"), r#"{"plugins":{"own@x":[]}}"#);
+        put(bc.join("settings.json"), r#"{"theme":"dark","enabledPlugins":{"own@x":true}}"#);
+
+        backup_skills(&a).unwrap();
+        let bak = latest_backup(&backups_root(&a)).unwrap();
+        assert!(is_skills_only(&bak) && !bak.join(".claude/projects").exists() && !bak.join(".claude/settings.json").exists());
+        assert!(!fs::read_to_string(bak.join(PLUGIN_SETTINGS)).unwrap().contains("SECRET"));
+
+        import(&b, Some(bak)).unwrap();
+        assert!(bc.join("skills/s/SKILL.md").exists() && bc.join("my-market/m.json").exists());
+        let installed = read(bc.join("plugins/installed_plugins.json"));
+        assert!(installed["plugins"]["own@x"].is_array());
+        assert_eq!(installed["plugins"]["p@m"][0]["installPath"], json!(bc.join("plugins").join("cache").join("p")));
+        assert_eq!(read(bc.join("plugins/known_marketplaces.json"))["m"]["installLocation"], json!(bc.join("my-market")));
+        assert_eq!(read(bc.join("settings.json")), json!({"theme": "dark", "enabledPlugins": {"own@x": true, "p@m": true}}));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "macos")]
