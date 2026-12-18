@@ -34,7 +34,7 @@ The app is not signed, so your system warns you once:
 4. Click **Import**. It takes the newest backup and files every chat under the account you are signed into.
 5. Open Claude again.
 
-To move to another computer (or a remote desktop), copy the newest folder from `Claude-Backups` to `Desktop/Claude-Backups` there, then click **Import** there.
+To move to another computer (or a remote desktop), copy the newest folder from `Claude-Backups` to `Desktop/Claude-Backups` there, then click **Import** there. Tick **Only skills and plugins** next to Import to leave the chats out, even if the backup has them. That works without signing in.
 
 ## Chats gone from the sidebar?
 
@@ -60,7 +60,7 @@ It never copies logins, cookies or tokens, so each account stays signed in as it
 ## Safety
 
 - It never deletes anything. A file only replaces an older copy of itself.
-- Before Import changes `~/.claude.json`, the desktop config or the plugin lists, it saves the old file next to it as `*.before-import-<date>`.
+- Before Import changes `~/.claude.json`, your settings, the desktop config or the plugin lists, it saves the old file next to it as `*.before-import-<date>`.
 - Backups are not encrypted, and your settings can contain API keys (for MCP servers). Don't share the backup folder.
 - Each backup is a full copy, so delete old ones from `Claude-Backups` now and then.
 

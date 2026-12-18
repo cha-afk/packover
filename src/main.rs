@@ -22,6 +22,7 @@ const APP_ITEMS: &[&str] = &[
 const ACCOUNT_KEYS: &[&str] = &["oauthAccount", "userID"];
 const PLUGIN_LISTS: &[&str] = &["installed_plugins.json", "known_marketplaces.json"];
 const PLUGIN_SETTINGS: &str = "plugin-settings.json";
+const PLUGIN_KEYS: &[&str] = &["enabledPlugins", "extraKnownMarketplaces"];
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -42,7 +43,7 @@ fn main() {
             opened.map(|_| String::new()).map_err(io::Error::other)
         }
         Some("backup") => backup(&h),
-        Some("import") => import(&h, args.get(1).map(PathBuf::from)),
+        Some("import") => import(&h, args.get(1).map(PathBuf::from), false),
         _ => {
             eprintln!("usage: packover backup | import [backup-folder]");
             std::process::exit(2);
@@ -81,10 +82,27 @@ fn app_dir(h: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
         h.join("Library/Application Support/Claude")
     } else if cfg!(windows) {
-        env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| h.join("AppData/Roaming")).join("Claude")
+        let dir = |var, usual| env::var_os(var).map(PathBuf::from).unwrap_or_else(|| h.join(usual));
+        let (roaming, local) = (dir("APPDATA", "AppData/Roaming"), dir("LOCALAPPDATA", "AppData/Local"));
+        windows_app_dir(&roaming, &local).unwrap_or_else(|| roaming.join("Claude"))
     } else {
         env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| h.join(".config")).join("Claude")
     }
+}
+
+/// Claude for Windows has kept its data in three places. The one in use has the newest config.json.
+fn windows_app_dir(roaming: &Path, local: &Path) -> Option<PathBuf> {
+    let claude_in = |dir: &str| {
+        let is_claude = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("claude_"));
+        subdirs(&local.join(dir)).into_iter().filter(is_claude)
+    };
+    [roaming.join("Claude")]
+        .into_iter()
+        .chain(claude_in("Claude-Data"))
+        .chain(claude_in("Packages").map(|p| p.join("LocalCache/Roaming/Claude")))
+        .filter_map(|d| Some((fs::metadata(d.join("config.json")).ok()?.modified().ok()?, d)))
+        .max()
+        .map(|(_, d)| d)
 }
 
 fn backups_root(h: &Path) -> PathBuf {
@@ -110,28 +128,32 @@ fn backup_skills(h: &Path) -> io::Result<String> {
         for item in ["skills", "plugins"] {
             c.tree(&claude.join(item), &dest.join(".claude").join(item), &[]);
         }
-        // Marketplaces added from a folder can sit in .claude, next to "plugins".
-        let known = read_json(&claude.join("plugins/known_marketplaces.json"))?.unwrap_or_default();
-        for m in known.as_object().into_iter().flat_map(Map::values) {
-            let Some(dir) = m["installLocation"].as_str().and_then(|p| Path::new(p).strip_prefix(&claude).ok()) else {
-                continue;
-            };
-            let inside = dir.components().all(|p| matches!(p, Component::Normal(_)));
-            if inside && dir != Path::new("") && !dir.starts_with("plugins") {
-                c.tree(&claude.join(dir), &dest.join(".claude").join(dir), &[]);
-            }
+        for dir in marketplace_dirs(&claude)? {
+            c.tree(&claude.join(&dir), &dest.join(".claude").join(&dir), &[]);
         }
         // Only the plugin part of the settings: the rest can hold API keys.
         let all = read_json(&claude.join("settings.json"))?.unwrap_or_default();
         let mut plugin_part = json!({});
-        for key in ["enabledPlugins", "extraKnownMarketplaces"] {
-            if let Some(v) = all.get(key) {
-                plugin_part[key] = v.clone();
+        for key in PLUGIN_KEYS {
+            if let Some(v) = all.get(*key) {
+                plugin_part[*key] = v.clone();
             }
         }
         fs::create_dir_all(dest)?;
         fs::write(dest.join(PLUGIN_SETTINGS), serde_json::to_vec_pretty(&plugin_part)?)
     })
+}
+
+/// Marketplaces added from a folder can sit in `.claude`, next to "plugins".
+fn marketplace_dirs(claude: &Path) -> io::Result<Vec<PathBuf>> {
+    let known = read_json(&claude.join("plugins/known_marketplaces.json"))?.unwrap_or_default();
+    let dirs = known.as_object().into_iter().flat_map(Map::values);
+    let dirs = dirs.filter_map(|m| after_claude(m["installLocation"].as_str()?));
+    Ok(dirs.filter(|d| d.components().all(|p| matches!(p, Component::Normal(_))) && !d.starts_with("plugins")).collect())
+}
+
+fn is_backup(p: &Path) -> bool {
+    p.join(".claude").is_dir() || p.join("app").is_dir()
 }
 
 fn is_skills_only(backup: &Path) -> bool {
@@ -152,32 +174,58 @@ fn pack(h: &Path, suffix: &str, fill: impl FnOnce(&mut Copier, &Path) -> io::Res
     Ok(format!("{}\nSaved to {}", c.report("backed up"), done.strip_prefix(h).unwrap_or(&done).display()))
 }
 
-fn import(h: &Path, from: Option<PathBuf>) -> io::Result<String> {
+fn import(h: &Path, from: Option<PathBuf>, skills_only: bool) -> io::Result<String> {
     let src = match from {
         Some(p) => p,
         None => latest_backup(&backups_root(h))?,
     };
-    if !src.join(".claude").is_dir() && !src.join("app").is_dir() {
+    if !is_backup(&src) {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not a Claude backup", src.display())));
     }
     let mut c = Copier::default();
     let (from, to) = (src.join(".claude"), h.join(".claude"));
-    c.tree(&from, &to, &[SKIP_IN_DOT_CLAUDE, &["plugins"]].concat());
+    let made_skills_only = is_skills_only(&src);
+    let skills_only = skills_only || made_skills_only;
+    if skills_only {
+        c.tree(&from.join("skills"), &to.join("skills"), &[]);
+        for dir in marketplace_dirs(&from)? {
+            c.tree(&from.join(&dir), &to.join(&dir), &[]);
+        }
+    } else {
+        c.tree(&from, &to, &[SKIP_IN_DOT_CLAUDE, &["plugins", "settings.json"]].concat());
+    }
     c.tree(&from.join("plugins"), &to.join("plugins"), PLUGIN_LISTS);
     for list in PLUGIN_LISTS {
-        merge_json_file(&from.join("plugins").join(list), &to.join("plugins").join(list), &[], Some(&to))?;
+        merge_json_file(&from.join("plugins").join(list), &to.join("plugins").join(list), &[], |v| rehome(v, &to))?;
     }
-    if is_skills_only(&src) {
-        merge_json_file(&src.join(PLUGIN_SETTINGS), &to.join("settings.json"), &[], Some(&to))?;
-        let next = "This backup has skills and plugins only, no chats. Quit Claude completely and open it again.";
-        return Ok(format!("{}\n{next}", c.report("imported")));
+    let settings = if made_skills_only { src.join(PLUGIN_SETTINGS) } else { from.join("settings.json") };
+    let all = read_json(&settings)?.unwrap_or_default();
+    let keys = all.as_object().into_iter().flat_map(Map::keys).map(String::as_str);
+    let skip: Vec<_> = keys.filter(|k| skills_only && !PLUGIN_KEYS.contains(k)).collect();
+    merge_json_file(&settings, &to.join("settings.json"), &skip, |v| {
+        if let Some(m) = v.get_mut("extraKnownMarketplaces") {
+            rehome(m, &to);
+        }
+    })?;
+    let summary = |c: &Copier, next: &str| {
+        let mut out = format!("{}\nUsed backup {}.", c.report("imported"), src.file_name().unwrap_or_default().to_string_lossy());
+        if c.copied == 0 && c.failed.is_empty() {
+            out += " It was imported before, or made on this computer. For files from another computer, \
+                    copy its backup folder into Claude-Backups here first.";
+        }
+        out + "\n" + next
+    };
+    if skills_only {
+        return Ok(summary(&c, "Only skills and plugins, no chats. Quit Claude completely and open it again."));
     }
     let app = app_dir(h);
     for item in APP_ITEMS.iter().filter(|i| !i.ends_with(".json")) {
         c.tree(&src.join("app").join(item), &app.join(item), &[]);
     }
-    merge_json_file(&src.join(".claude.json"), &h.join(".claude.json"), ACCOUNT_KEYS, None)?;
-    merge_json_file(&src.join("app/claude_desktop_config.json"), &app.join("claude_desktop_config.json"), &[], None)?;
+    merge_json_file(&src.join(".claude.json"), &h.join(".claude.json"), ACCOUNT_KEYS, |_| {})?;
+    // This folder may not exist on another computer, so Claude picks its own there.
+    let skip = &["coworkUserFilesPath"];
+    merge_json_file(&src.join("app/claude_desktop_config.json"), &app.join("claude_desktop_config.json"), skip, |_| {})?;
 
     let next = match current_account(&app) {
         Some((acct, org)) => {
@@ -189,7 +237,7 @@ fn import(h: &Path, from: Option<PathBuf>) -> io::Result<String> {
         }
         None => "Your chats are not in the sidebar yet: open Claude, sign in, then import again.",
     };
-    Ok(format!("{}\n{next}", c.report("imported")))
+    Ok(summary(&c, next))
 }
 
 fn latest_backup(root: &Path) -> io::Result<PathBuf> {
@@ -198,7 +246,7 @@ fn latest_backup(root: &Path) -> io::Result<PathBuf> {
         return Err(if e.kind() == io::ErrorKind::NotFound { none() } else { e });
     }
     let finished = |p: &PathBuf| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
-    subdirs(root).into_iter().filter(finished).max().ok_or_else(none)
+    subdirs(root).into_iter().filter(finished).filter(|p| is_backup(p)).max().ok_or_else(none)
 }
 
 fn subdirs(p: &Path) -> Vec<PathBuf> {
@@ -228,13 +276,19 @@ fn read_json(path: &Path) -> io::Result<Option<Value>> {
     }
 }
 
+fn after_claude(path: &str) -> Option<PathBuf> {
+    let (_, rest) = path.split_once("/.claude/").or_else(|| path.split_once("\\.claude\\"))?;
+    let rest: PathBuf = rest.split(['/', '\\']).collect();
+    (rest != Path::new("")).then_some(rest)
+}
+
 /// Points paths inside another computer's or user's `.claude` folder at this one.
 fn rehome(v: &mut Value, claude: &Path) {
     match v {
         Value::String(s) => {
-            let Some((_, rest)) = s.split_once("/.claude/").or_else(|| s.split_once("\\.claude\\")) else { return };
-            let path = claude.join(rest.split(['/', '\\']).collect::<PathBuf>());
-            *s = path.to_string_lossy().into_owned();
+            if let Some(rest) = after_claude(s) {
+                *s = claude.join(rest).to_string_lossy().into_owned();
+            }
         }
         Value::Array(a) => a.iter_mut().for_each(|v| rehome(v, claude)),
         Value::Object(o) => o.values_mut().for_each(|v| rehome(v, claude)),
@@ -242,11 +296,9 @@ fn rehome(v: &mut Value, claude: &Path) {
     }
 }
 
-fn merge_json_file(src: &Path, dst: &Path, skip: &[&str], claude: Option<&Path>) -> io::Result<()> {
+fn merge_json_file(src: &Path, dst: &Path, skip: &[&str], fix: impl FnOnce(&mut Value)) -> io::Result<()> {
     let Some(mut from) = read_json(src)? else { return Ok(()) };
-    if let Some(claude) = claude {
-        rehome(&mut from, claude);
-    }
+    fix(&mut from);
     let mut cur = match fs::read(dst) {
         Ok(b) => {
             fs::copy(dst, dst.with_extension(format!("json.before-import-{}", stamp(SystemTime::now()))))?;
@@ -403,6 +455,25 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_claude_folder_in_use() {
+        let root = env::temp_dir().join(format!("packover-appdir-{}", std::process::id()));
+        let (roaming, local) = (root.join("Roaming"), root.join("Local"));
+        assert_eq!(windows_app_dir(&roaming, &local), None);
+        let places = [
+            roaming.join("Claude"),
+            local.join("Packages").join("Claude_x").join("LocalCache/Roaming/Claude"),
+            local.join("Claude-Data").join("claude_x"),
+        ];
+        for (age, dir) in [30, 20, 10].into_iter().zip(&places) {
+            fs::create_dir_all(dir).unwrap();
+            let f = fs::File::create(dir.join("config.json")).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+            assert_eq!(windows_app_dir(&roaming, &local).as_ref(), Some(dir));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn skills_backup_moves_to_another_user() {
         let root = env::temp_dir().join(format!("packover-skills-{}", std::process::id()));
         let put = |p: PathBuf, text: &str| {
@@ -429,13 +500,24 @@ mod tests {
         assert!(is_skills_only(&bak) && !bak.join(".claude/projects").exists() && !bak.join(".claude/settings.json").exists());
         assert!(!fs::read_to_string(bak.join(PLUGIN_SETTINGS)).unwrap().contains("SECRET"));
 
-        import(&b, Some(bak)).unwrap();
+        fs::create_dir_all(backups_root(&a).join("zz not a backup")).unwrap();
+        assert_eq!(latest_backup(&backups_root(&a)).unwrap(), bak);
+
+        import(&b, Some(bak), false).unwrap();
         assert!(bc.join("skills/s/SKILL.md").exists() && bc.join("my-market/m.json").exists());
         let installed = read(bc.join("plugins/installed_plugins.json"));
         assert!(installed["plugins"]["own@x"].is_array());
         assert_eq!(installed["plugins"]["p@m"][0]["installPath"], json!(bc.join("plugins").join("cache").join("p")));
         assert_eq!(read(bc.join("plugins/known_marketplaces.json"))["m"]["installLocation"], json!(bc.join("my-market")));
         assert_eq!(read(bc.join("settings.json")), json!({"theme": "dark", "enabledPlugins": {"own@x": true, "p@m": true}}));
+
+        // The same from a full backup: still no chats and no other settings.
+        let (full, c) = (root.join("full"), root.join("c"));
+        Copier::default().tree(&ac, &full.join(".claude"), &[]);
+        import(&c, Some(full), true).unwrap();
+        let cc = c.join(".claude");
+        assert!(cc.join("skills/s/SKILL.md").exists() && cc.join("my-market/m.json").exists() && !cc.join("projects").exists());
+        assert_eq!(read(cc.join("settings.json")), json!({"enabledPlugins": {"p@m": true}}));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -474,12 +556,12 @@ mod tests {
         assert_eq!(latest_backup(&root_dir).unwrap(), bak);
 
         sign_in("A", "OB");
-        import(&h, None).unwrap();
+        import(&h, None, false).unwrap();
         assert!(!app.join("claude-code-sessions/A/OB").exists());
 
         sign_in("B", "OB");
         fs::write(h.join(".claude/skills/s/SKILL.md"), "newer").unwrap();
-        import(&h, None).unwrap();
+        import(&h, None, false).unwrap();
         assert_eq!(fs::read_to_string(app.join("claude-code-sessions/B/OB/local_1.json")).unwrap(), "chat");
         assert_eq!(fs::read_to_string(h.join(".claude/skills/s/SKILL.md")).unwrap(), "newer");
         for e in fs::read_dir(&h).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".claude.json")) {

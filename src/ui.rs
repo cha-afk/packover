@@ -63,7 +63,7 @@ const STEPS: [(&str, &str, Option<(&str, &str, &str, Job)>); 3] = [
     (
         "Unpack into the new account",
         "Adds your latest backup, deletes nothing",
-        Some(("Import", "Importing", "Import failed", |h| import(h, None))),
+        Some(("Import", "Importing", "Import failed", |h| import(h, None, false))),
     ),
 ];
 
@@ -82,7 +82,7 @@ pub fn run(h: PathBuf) -> Result<(), String> {
     let mut result: Option<Result<String, (&str, String)>> = None;
     let mut fonts_set = false;
     let mut from_codex = false;
-    let mut skills_only = false;
+    let mut skills_only = [false; STEPS.len()];
     let mut finding: Option<Receiver<io::Result<Vec<Missing>>>> = None;
     let mut found: Vec<(Missing, bool)> = Vec::new();
 
@@ -168,16 +168,24 @@ pub fn run(h: PathBuf) -> Result<(), String> {
                 let text = Rect::from_min_max(pos2(row.left() + 40.0, row.top()), row.max);
                 let mut cell = ui.new_child(UiBuilder::new().max_rect(text));
                 cell.label(medium(title, 15.0).color(c.text));
-                let hint = if i == 0 && skills_only { "Skills and plugins, no chats or settings" } else { hint };
+                let hint = match i {
+                    0 if skills_only[i] => "Skills and plugins, no chats or settings",
+                    2 if skills_only[i] => "Adds just those from your latest backup",
+                    _ => hint,
+                };
                 cell.label(RichText::new(hint).size(13.0).color(c.secondary));
-                if i == 0 {
+                if action.is_some() {
                     cell.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, c.secondary);
                     let label = RichText::new("Only skills and plugins").size(13.0).color(c.text);
-                    cell.add_enabled(idle, egui::Checkbox::new(&mut skills_only, label));
+                    cell.add_enabled(idle, egui::Checkbox::new(&mut skills_only[i], label));
                 }
 
                 let Some((name, busy, failed, job)) = *action else { continue };
-                let job = if i == 0 && skills_only { backup_skills } else { job };
+                let job = match i {
+                    0 if skills_only[i] => backup_skills,
+                    2 if skills_only[i] => |h: &Path| import(h, None, true),
+                    _ => job,
+                };
                 let button = styled(&c, name, i == 0);
                 let place = Rect::from_min_size(pos2(row.right() - 88.0, row.top() + 2.0), vec2(88.0, 36.0));
                 let clicked = cell.add_enabled_ui(idle, |ui| ui.put(place, button)).inner.clicked();
